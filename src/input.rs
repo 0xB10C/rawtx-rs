@@ -1199,6 +1199,7 @@ mod tests {
         let tx = decode_tx(testdata::TX_COINBASE_2);
         let in0 = &tx.input[0];
         assert_eq!(in0.get_type().unwrap(), InputType::Coinbase);
+        assert_eq!(in0.script_sig.count_sigops_legacy(), 1);
         assert_eq!(in0.sigops().unwrap(), 4);
     }
 
@@ -1975,12 +1976,22 @@ mod tests {
     }
 
     #[test]
-    fn coinbase_inputs_count_their_script_sig_sigops() {
-        // this coinbase has one signature operation in its script_sig, which
-        // counts as a legacy sigop and is therefore scaled by four
-        let coinbase = first_input(testdata::TX_COINBASE_2);
-        assert_eq!(coinbase.get_type().unwrap(), InputType::Coinbase);
-        assert_eq!(coinbase.script_sig.count_sigops_legacy(), 1);
-        assert_eq!(coinbase.sigops().unwrap(), 4);
+    fn lax_der_input_types() {
+        let lax_signature = script_sig_pushes(testdata::TX_P2PKH_LAX_DER)[0].clone();
+
+        let p2pk = input_with(push_script(std::slice::from_ref(&lax_signature)), &[]);
+        assert_eq!(p2pk.get_type().unwrap(), InputType::P2pkLaxDer);
+
+        let p2ms = input_with(push_script(&[Vec::new(), lax_signature]), &[]);
+        assert_eq!(p2ms.get_type().unwrap(), InputType::P2msLaxDer);
+    }
+
+    #[test]
+    fn witness_with_unmatched_script_sig_is_unknown() {
+        // a witness together with a script_sig that matches none of the known
+        // nested SegWit shapes
+        let input = input_with(push_script(&[vec![0x11; 4]]), &[vec![0x11; 20]]);
+        assert_eq!(input.get_type().unwrap(), InputType::Unknown);
+        assert!(!input.is_scripthash_input().unwrap());
     }
 }
