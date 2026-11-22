@@ -880,37 +880,60 @@ mod tests {
         assert!(is_opreturn_counterparty(&tx));
     }
 
+    /// Applies the RC4 keystream CounterParty uses for a transaction spending
+    /// `txid` first: the key is the human readable (block-explorer)
+    /// representation of the txid. Encrypts and decrypts alike.
+    #[cfg(feature = "counterparty")]
+    fn counterparty_rc4(txid: bitcoin::Txid, data: &mut [u8]) {
+        use rc4::{consts::U32, Key, KeyInit, Rc4, StreamCipher};
+
+        let mut key_bytes = txid.to_byte_array();
+        key_bytes.reverse();
+        let key = Key::<U32>::from_slice(&key_bytes);
+        let mut rc4 = Rc4::new(key);
+        rc4.apply_keystream(data);
+    }
+
     /// Builds a transaction with a single OP_RETURN output carrying the given
     /// plaintext, encrypted the way CounterParty does it: RC4 with the human
     /// readable (block-explorer) representation of the first input's outpoint
     /// txid as key.
     #[cfg(feature = "counterparty")]
     fn counterparty_opreturn_tx(plaintext: &[u8]) -> Transaction {
-        use bitcoin::absolute::LockTime;
-        use bitcoin::blockdata::opcodes::all::OP_RETURN;
-        use bitcoin::blockdata::transaction::Version;
-        use bitcoin::hashes::Hash;
-        use bitcoin::script::{Builder, PushBytesBuf};
-        use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Txid, Witness};
-        use rc4::{consts::U32, Key, KeyInit, Rc4, StreamCipher};
-        use std::convert::TryFrom;
+        use bitcoin::{OutPoint, Txid};
 
         // An asymmetric byte pattern (0x00..=0x1f): a txid that reads the same
         // forwards and backwards would not catch a key byte-order bug.
         let txid = Txid::from_byte_array(std::array::from_fn(|i| i as u8));
-        let mut key_bytes = txid.to_byte_array();
-        key_bytes.reverse();
-        let key = Key::<U32>::from_slice(&key_bytes);
+        counterparty_opreturn_tx_spending(plaintext, txid, OutPoint { txid, vout: 0 })
+    }
+
+    /// Builds a transaction with a single OP_RETURN output carrying the given
+    /// plaintext, encrypted with `key_txid` as CounterParty would for a
+    /// transaction spending `key_txid` first. The single input of the
+    /// transaction spends `previous_output`, which may be an outpoint of a
+    /// different transaction.
+    #[cfg(feature = "counterparty")]
+    fn counterparty_opreturn_tx_spending(
+        plaintext: &[u8],
+        key_txid: bitcoin::Txid,
+        previous_output: bitcoin::OutPoint,
+    ) -> Transaction {
+        use bitcoin::absolute::LockTime;
+        use bitcoin::blockdata::opcodes::all::OP_RETURN;
+        use bitcoin::blockdata::transaction::Version;
+        use bitcoin::script::{Builder, PushBytesBuf};
+        use bitcoin::{Amount, ScriptBuf, Sequence, TxIn, TxOut, Witness};
+        use std::convert::TryFrom;
 
         let mut payload = plaintext.to_vec();
-        let mut rc4 = Rc4::new(key);
-        rc4.apply_keystream(&mut payload);
+        counterparty_rc4(key_txid, &mut payload);
 
         Transaction {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
-                previous_output: OutPoint { txid, vout: 0 },
+                previous_output,
                 script_sig: ScriptBuf::new(),
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
@@ -1041,6 +1064,30 @@ mod tests {
         }
     }
 
+    /// The OP_RETURN data has to be longer than the eight byte CounterParty
+    /// prefix, as the prefix alone carries no message.
+    #[test]
+    #[cfg(feature = "counterparty")]
+    fn test_is_opreturn_counterparty_prefix_length_boundary() {
+        const CNTRPRTY: [u8; 8] = [0x43, 0x4e, 0x54, 0x52, 0x50, 0x52, 0x54, 0x59];
+
+        // exactly the eight byte prefix and nothing else
+        let tx = counterparty_opreturn_tx(&CNTRPRTY);
+        assert_eq!(tx.output[0].script_pubkey.len(), 2 + 8);
+        assert!(!is_opreturn_counterparty(&tx));
+
+        // the prefix plus a single byte of data
+        let mut plaintext = CNTRPRTY.to_vec();
+        plaintext.push(0x00);
+        let tx = counterparty_opreturn_tx(&plaintext);
+        assert_eq!(tx.output[0].script_pubkey.len(), 2 + 9);
+        assert!(is_opreturn_counterparty(&tx));
+
+        // seven bytes of data, shorter than the prefix
+        let tx = counterparty_opreturn_tx(&CNTRPRTY[..7]);
+        assert!(!is_opreturn_counterparty(&tx));
+    }
+
     #[test]
     #[cfg(feature = "counterparty")]
     fn test_is_p2ms_counterparty_tx() {
@@ -1053,10 +1100,69 @@ mod tests {
         assert!(!is_p2ms_counterparty(&tx));
     }
 
+    /// A P2MS output requiring `n` of `m` signatures. The pushed "public keys"
+    /// are not real public keys, which P2MS outputs carrying data don't have
+    /// either.
+    #[cfg(feature = "counterparty")]
+    fn multisig_output(n: u8, m: u8) -> TxOut {
+        use bitcoin::blockdata::opcodes::all::{OP_CHECKMULTISIG, OP_PUSHNUM_1};
+        use bitcoin::blockdata::opcodes::Opcode;
+        use bitcoin::script::Builder;
+
+        let push_num = |x: u8| Opcode::from(OP_PUSHNUM_1.to_u8() + x - 1);
+        let mut builder = Builder::new().push_opcode(push_num(n));
+        for i in 0..m {
+            builder = builder.push_slice([0x02u8 + i; 33]);
+        }
+        TxOut {
+            value: Amount::from_sat(1234),
+            script_pubkey: builder
+                .push_opcode(push_num(m))
+                .push_opcode(OP_CHECKMULTISIG)
+                .into_script(),
+        }
+    }
+
+    /// CounterParty only uses 1-of-3 P2MS outputs. Multisig outputs of other
+    /// sizes are skipped, so that a 1-of-3 output behind them is still found.
+    #[test]
+    #[cfg(feature = "counterparty")]
+    fn test_is_p2ms_counterparty_skips_other_multisig_sizes() {
+        use crate::output::OutputTypeDetection;
+
+        for (n, m) in [(1u8, 2u8), (2, 3), (2, 2), (3, 3)] {
+            let decoy = multisig_output(n, m);
+            assert!(decoy.is_p2ms(), "the decoy output is a P2MS output");
+
+            // on its own the decoy is not a CounterParty transaction
+            let mut tx = counterparty_p2ms_tx();
+            tx.output = vec![decoy.clone()];
+            assert!(
+                !is_p2ms_counterparty(&tx),
+                "a {}-of-{} P2MS output is not CounterParty",
+                n,
+                m
+            );
+
+            // the 1-of-3 CounterParty output behind the decoy is still found
+            let mut tx = counterparty_p2ms_tx();
+            tx.output.insert(0, decoy);
+            assert!(
+                is_p2ms_counterparty(&tx),
+                "a {}-of-{} P2MS output must not hide the CounterParty output",
+                n,
+                m
+            );
+        }
+    }
+
     #[test]
     #[cfg(feature = "counterparty")]
     fn test_is_p2sh_counterparty_tx() {
         assert!(is_p2sh_counterparty(&counterparty_p2sh_tx()));
+
+        // a transaction without P2SH inputs
+        assert!(!is_p2sh_counterparty(&decode_tx(testdata::TX_P2WPKH)));
     }
 
     /// A CounterParty transaction storing its data in two 1-of-3 P2MS outputs.
@@ -1312,5 +1418,209 @@ mod tests {
             }),
             "a CounterParty payload in a 10 byte first push must be detected"
         );
+    }
+
+    /// A P2SH input whose redeem script holds `script_pushes` data pushes,
+    /// optionally preceded by an opcode. The first push is `first_push`, the
+    /// others push a single byte. The script_sig is just the push of the
+    /// redeem script.
+    #[cfg(feature = "counterparty")]
+    fn p2sh_input_with_redeem_script(
+        first_push: &[u8],
+        script_pushes: usize,
+        leading_opcode: bool,
+    ) -> TxIn {
+        use bitcoin::blockdata::opcodes::all::OP_DUP;
+        use bitcoin::script::{Builder, PushBytesBuf};
+        use bitcoin::{OutPoint, Sequence, Witness};
+        use std::convert::TryFrom;
+
+        let mut builder = Builder::new();
+        if leading_opcode {
+            builder = builder.push_opcode(OP_DUP);
+        }
+        for i in 0..script_pushes {
+            if i == 0 {
+                builder = builder.push_slice(PushBytesBuf::try_from(first_push.to_vec()).unwrap());
+            } else {
+                builder = builder.push_slice([0x42u8]);
+            }
+        }
+        let redeem_script = builder.into_script();
+
+        TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array([0x55; 32]),
+                vout: 0,
+            },
+            script_sig: Builder::new()
+                .push_slice(PushBytesBuf::try_from(redeem_script.to_bytes()).unwrap())
+                .into_script(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }
+    }
+
+    /// Redeem scripts with fewer than eight instructions are not considered
+    /// CounterParty redeem scripts. They are skipped, so that a CounterParty
+    /// input behind them is still found.
+    #[test]
+    #[cfg(feature = "counterparty")]
+    fn test_is_p2sh_counterparty_redeem_script_length() {
+        use crate::input::{InputType, InputTypeDetection};
+
+        const CNTRPRTY: [u8; 8] = [0x43, 0x4e, 0x54, 0x52, 0x50, 0x52, 0x54, 0x59];
+        let mut cntrprty_push = CNTRPRTY.to_vec();
+        cntrprty_push.extend_from_slice(&[0x42; 4]);
+
+        // A redeem script with eight instructions whose first push starts
+        // with the CNTRPRTY prefix is detected. This pins the library's
+        // current threshold: the real CounterParty P2SH redeem scripts seen
+        // so far have nine instructions; the eight is not taken from the
+        // CounterParty spec.
+        let eight = p2sh_input_with_redeem_script(&cntrprty_push, 8, false);
+        assert_eq!(eight.get_type().unwrap(), InputType::P2sh);
+        let mut tx = counterparty_p2sh_tx();
+        tx.input = vec![eight];
+        assert!(is_p2sh_counterparty(&tx));
+
+        // With seven instructions and the same first push it is not.
+        let seven = p2sh_input_with_redeem_script(&cntrprty_push, 7, false);
+        assert_eq!(seven.get_type().unwrap(), InputType::P2sh);
+        let mut tx = counterparty_p2sh_tx();
+        tx.input = vec![seven];
+        assert!(!is_p2sh_counterparty(&tx));
+
+        // a redeem script with seven instructions is skipped
+        let short = p2sh_input_with_redeem_script(&[0x42], 7, false);
+        assert_eq!(short.get_type().unwrap(), InputType::P2sh);
+        let mut tx = counterparty_p2sh_tx();
+        tx.input.insert(0, short);
+        assert!(
+            is_p2sh_counterparty(&tx),
+            "a short redeem script must not hide the CounterParty input"
+        );
+
+        // a redeem script starting with an opcode instead of a data push is
+        // skipped as well
+        let opcode_first = p2sh_input_with_redeem_script(&[0x42], 8, true);
+        assert_eq!(opcode_first.get_type().unwrap(), InputType::P2sh);
+        let mut tx = counterparty_p2sh_tx();
+        tx.input.insert(0, opcode_first);
+        assert!(
+            is_p2sh_counterparty(&tx),
+            "a redeem script starting with an opcode must not hide the CounterParty input"
+        );
+    }
+
+    /// Coinbase transactions are never CounterParty transactions, even when
+    /// they carry data that decrypts to the CNTRPRTY prefix. The outpoint of
+    /// a coinbase input has an all-zero txid, so such data is encrypted with
+    /// an all-zero key.
+    #[test]
+    #[cfg(feature = "counterparty")]
+    fn test_counterparty_detection_skips_coinbase() {
+        use bitcoin::{OutPoint, Txid};
+
+        const CNTRPRTY: [u8; 8] = [0x43, 0x4e, 0x54, 0x52, 0x50, 0x52, 0x54, 0x59];
+
+        for rawtx in [
+            testdata::TX_COINBASE,
+            testdata::TX_COINBASE_2,
+            testdata::TX_COINBASE_WITNESS,
+        ] {
+            let tx = decode_tx(rawtx);
+            assert!(tx.is_coinbase());
+            assert!(!is_opreturn_counterparty(&tx));
+            assert!(!is_p2ms_counterparty(&tx));
+            assert!(!is_p2sh_counterparty(&tx));
+        }
+
+        let zero_txid = Txid::all_zeros();
+        // Spends an output of the transaction with the all-zero txid. Unlike
+        // the null outpoint, this is not a coinbase input.
+        let non_null = OutPoint {
+            txid: zero_txid,
+            vout: 0,
+        };
+        assert!(!non_null.is_null());
+
+        // OP_RETURN data encrypted with the all-zero key
+        let mut plaintext = CNTRPRTY.to_vec();
+        plaintext.extend_from_slice(&[0x42; 4]);
+        let tx = counterparty_opreturn_tx_spending(&plaintext, zero_txid, non_null);
+        assert!(!tx.is_coinbase());
+        assert!(is_opreturn_counterparty(&tx));
+        let tx = counterparty_opreturn_tx_spending(&plaintext, zero_txid, OutPoint::null());
+        assert!(tx.is_coinbase());
+        assert!(!is_opreturn_counterparty(&tx));
+
+        // P2MS data re-encrypted with the all-zero key. Only the first
+        // 1-of-3 output is kept, so the transaction has a single candidate.
+        let mut tx = counterparty_p2ms_tx();
+        let real_txid = tx.input[0].previous_output.txid;
+        tx.output.truncate(1);
+        let mut script = tx.output[0].script_pubkey.to_bytes();
+        // OP_PUSHNUM_1 OP_PUSHBYTES_33 <pubkey marker> <31 byte payload> ...
+        let payload = &mut script[3..35];
+        counterparty_rc4(real_txid, payload);
+        assert!(payload[1..].starts_with(&CNTRPRTY));
+        counterparty_rc4(zero_txid, payload);
+        tx.output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(script);
+
+        tx.input[0].previous_output = non_null;
+        assert!(!tx.is_coinbase());
+        assert!(is_p2ms_counterparty(&tx));
+        tx.input[0].previous_output = OutPoint::null();
+        assert!(tx.is_coinbase());
+        assert!(!is_p2ms_counterparty(&tx));
+
+        // The P2SH detection cannot be tested like this: in a coinbase
+        // transaction no redeem script is extracted from the input, so the
+        // CounterParty data of a real transaction is not detected even
+        // without the coinbase check.
+        let mut tx = counterparty_p2sh_tx();
+        tx.input[0].previous_output = OutPoint::null();
+        assert!(tx.is_coinbase());
+        assert!(!is_p2sh_counterparty(&tx));
+    }
+
+    /// CounterParty data encrypted for a transaction spending a different
+    /// outpoint txid is not detected.
+    #[test]
+    #[cfg(feature = "counterparty")]
+    fn test_counterparty_detection_with_wrong_key() {
+        use bitcoin::{OutPoint, Txid};
+
+        const CNTRPRTY: [u8; 8] = [0x43, 0x4e, 0x54, 0x52, 0x50, 0x52, 0x54, 0x59];
+
+        // OP_RETURN: encrypted for one txid, spending another
+        let mut plaintext = CNTRPRTY.to_vec();
+        plaintext.extend_from_slice(&[0x42; 4]);
+        let key_txid = Txid::from_byte_array([0x11; 32]);
+        let tx = counterparty_opreturn_tx_spending(
+            &plaintext,
+            key_txid,
+            OutPoint {
+                txid: key_txid,
+                vout: 0,
+            },
+        );
+        assert!(is_opreturn_counterparty(&tx));
+        let tx = counterparty_opreturn_tx_spending(
+            &plaintext,
+            key_txid,
+            OutPoint {
+                txid: Txid::from_byte_array([0x22; 32]),
+                vout: 0,
+            },
+        );
+        assert!(!is_opreturn_counterparty(&tx));
+
+        // P2MS: a real transaction with a different first outpoint txid
+        let mut tx = counterparty_p2ms_tx();
+        assert!(is_p2ms_counterparty(&tx));
+        tx.input[0].previous_output.txid = Txid::from_byte_array([0x22; 32]);
+        assert!(!is_p2ms_counterparty(&tx));
     }
 }
