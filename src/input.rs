@@ -48,7 +48,7 @@ impl fmt::Display for InputError {
                 write!(f, "Could not extract sigops infos from input: {}", e)
             }
             InputError::ScriptHashInfo(e) => {
-                write!(f, "Could not extract sighash infos from input: {}", e)
+                write!(f, "Could not extract script hash infos from input: {}", e)
             }
         }
     }
@@ -992,7 +992,7 @@ mod tests {
             ),
             (
                 InputError::ScriptHashInfo(inner.clone()),
-                "Could not extract sighash infos from input: ",
+                "Could not extract script hash infos from input: ",
             ),
         ];
 
